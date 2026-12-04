@@ -1,0 +1,84 @@
+name: Lombard Monitor (free runner)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/20 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lombard-monitor-free
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout public monitor code
+        uses: actions/checkout@v4
+
+      - name: Checkout private state repository
+        uses: actions/checkout@v4
+        with:
+          repository: kulinaruga-oss/Lombard-monitor
+          ref: main
+          token: ${{ secrets.STATE_REPO_TOKEN }}
+          path: private-state
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore private product history and crawl state
+        run: |
+          test -s private-state/seen_products.json
+          test -s private-state/crawl_state.json
+          cp private-state/seen_products.json ./seen_products.json
+          cp private-state/crawl_state.json ./crawl_state.json
+
+      - name: Run monitor tests
+        env:
+          BOT_TOKEN: test-token
+          CHAT_ID: "123"
+        run: python -m unittest discover -s tests -v
+
+      - name: Run product monitor
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python monitor.py
+
+      - name: Save updated state to private repository
+        if: success()
+        working-directory: private-state
+        run: |
+          cp ../seen_products.json ./seen_products.json
+          cp ../crawl_state.json ./crawl_state.json
+          git config user.name "Lombard Monitor"
+          git config user.email "actions@github.com"
+          git add seen_products.json crawl_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update private monitor state"
+            git push origin main
+          fi
+
+      - name: Notify Telegram about workflow failure
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$BOT_TOKEN" ] && [ -n "$CHAT_ID" ]; then
+            curl --fail --silent --show-error --max-time 20 \
+              "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${CHAT_ID}" \
+              --data-urlencode "text=🔴 Lombard Monitor: запуск завершился с ошибкой. Логи: ${RUN_URL}" || true
+          fi
